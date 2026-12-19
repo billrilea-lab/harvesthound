@@ -1,0 +1,503 @@
+#!/usr/bin/env python3
+"""
+HarvestHound v0.1 (MVP) — post-quantum readiness checker for macOS + Linux.
+Built by LemDev. Design: Quantum-Ready-App-Design-2026-12-10.md
+
+Rules baked in:
+- Scan is READ-ONLY. Only version/read commands below are ever run.
+- Keys: type + SHA256 fingerprint only (what `ssh-keygen -l` prints).
+  NEVER collected: private keys or contents, passwords, file contents,
+  browsing data, email contents, personal files.
+- Output: one self-contained HTML report + one JSON twin.
+- MVP scope: scan + report + local-AI *detection* only. The checker does
+  NOT send findings to any AI, does NOT run fixes, and has NO cloud
+  connection of any kind. Fix approval cards arrive in a later stage.
+"""
+import datetime, hashlib, html, json, os, platform, re, shutil, socket
+import subprocess, sys, urllib.request
+
+VERSION = "0.1.0-mvp"
+CHECKS = []
+
+def run(cmd, timeout=30):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return (p.stdout or "") + (p.stderr or "")
+    except Exception as e:
+        return f"__ERR__ {e}"
+
+def add(cid, name, value, threshold, verdict, meaning, source):
+    CHECKS.append({"id": cid, "name": name, "value": value,
+                   "threshold": threshold, "verdict": verdict,
+                   "meaning": meaning, "source": source})
+
+def find_tool(name, extra_paths):
+    p = shutil.which(name)
+    if p:
+        return p
+    for cand in extra_paths:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+IS_MAC = platform.system() == "Darwin"
+IS_LINUX = platform.system() == "Linux"
+HOME = os.path.expanduser("~")
+
+# ---------- OS ----------
+def check_os():
+    if IS_MAC:
+        v = run(["sw_vers", "-productVersion"]).strip()
+        add("M1", "macOS version", f"macOS {v}", "26 or newer",
+            "PASS" if v and float(".".join(v.split(".")[:2])) >= 26 else "WATCH",
+            "macOS 26+ offers hybrid post-quantum TLS system-wide (Apple). Older systems follow their update path.",
+            "sw_vers -productVersion")
+        return v
+    if IS_LINUX:
+        pretty = ""
+        try:
+            for line in open("/etc/os-release"):
+                if line.startswith("PRETTY_NAME="):
+                    pretty = line.split("=", 1)[1].strip().strip('"')
+        except Exception:
+            pretty = platform.platform()
+        kern = platform.release()
+        m = re.search(r"Ubuntu (\d+)\.(\d+)", pretty)
+        verdict, meaning = "WATCH", "Release support status not verified by this build — named plainly instead of guessed."
+        if m and (int(m.group(1)), int(m.group(2))) >= (22, 4):
+            verdict, meaning = "PASS", "A supported Ubuntu LTS release."
+        add("L1", "Operating system", f"{pretty}, kernel {kern}", "Supported (non-EOL) release",
+            verdict, meaning, "/etc/os-release + uname -r")
+        return pretty
+    add("OS", "Operating system", platform.platform(), "macOS or Linux", "WATCH",
+        "This build covers macOS and Linux; Windows is v1.1.", "platform module")
+    return platform.platform()
+
+# ---------- OpenSSL ----------
+def check_openssl():
+    out = run(["openssl", "version"]).strip()
+    m = re.search(r"OpenSSL (\d+)\.(\d+)\.(\d+)", out)
+    verdict, meaning = "WATCH", "Version recorded."
+    if m:
+        if (int(m.group(1)), int(m.group(2))) >= (3, 5):
+            verdict, meaning = "PASS", "OpenSSL 3.5+ can offer the X25519MLKEM768 post-quantum group for TLS tests."
+        else:
+            meaning = "Older TLS library: works, but cannot itself offer the ML-KEM group (needs 3.5+). Not a break — the apps using their own TLS stacks are unaffected."
+    add("TLS-LIB", "OpenSSL version", out or "not found", "3.5+ for ML-KEM TLS offers",
+        verdict, meaning, "openssl version")
+
+# ---------- OpenSSH ----------
+def parse_ssh_version(out):
+    m = re.search(r"OpenSSH_(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+def check_openssh():
+    out = run(["ssh", "-V"]).strip().splitlines()
+    ver_line = out[0] if out else "ssh not found"
+    v = parse_ssh_version(ver_line)
+    kex = run(["ssh", "-Q", "kex"])
+    has_mlkem = "mlkem768x25519" in kex
+    has_sntrup = "sntrup761x25519" in kex
+    if v and v >= (10, 0) and has_mlkem:
+        verdict, meaning = "PASS", "OpenSSH 10+ with the ML-KEM hybrid as an offered key exchange."
+    elif v and v >= (9, 0):
+        verdict = "FIX"
+        meaning = ("Has the older sntrup761 post-quantum hybrid (default since 9.0) but not the current ML-KEM hybrid. "
+                   "Fix: update OpenSSH through the OS's own updates.") if has_sntrup else \
+                  "OpenSSH 9.x without a PQ hybrid listed. Fix: update OpenSSH through the OS's own updates."
+    elif v:
+        verdict, meaning = "FIX", "Below OpenSSH 9.0: no post-quantum key exchange at all. Fix: update OpenSSH through the OS's own updates."
+    else:
+        verdict, meaning = "WATCH", "OpenSSH version could not be read."
+    add("S3", "OpenSSH + PQ key exchange",
+        f"{ver_line} | ML-KEM offered: {'yes' if has_mlkem else 'no'} | sntrup761 offered: {'yes' if has_sntrup else 'no'}",
+        "OpenSSH 10.0+ with mlkem768x25519 offered", verdict, meaning, "ssh -V + ssh -Q kex")
+
+# ---------- SSH keys ----------
+def key_lines(path):
+    out = run(["ssh-keygen", "-l", "-f", path])
+    lines = []
+    for line in out.splitlines():
+        m = re.match(r"\s*(\d+)\s+(SHA256:\S+)\s+(.*?)\s*\((\w+)\)\s*$", line)
+        if m:
+            lines.append({"bits": m.group(1), "fingerprint": m.group(2),
+                          "comment": m.group(3), "type": m.group(4)})
+    return lines
+
+def check_user_keys():
+    import glob
+    pubs = sorted(glob.glob(os.path.join(HOME, ".ssh", "*.pub")))
+    if not pubs:
+        add("S1", "SSH user key types", "No .ssh/*.pub keys found", "No RSA keys",
+            "WATCH", "Nothing to check on this machine.", "~/.ssh/*.pub via ssh-keygen -l")
+        return
+    allk, rsa = [], []
+    for p in pubs:
+        for k in key_lines(p):
+            allk.append(f"{os.path.basename(p)}: {k['bits']} {k['fingerprint']} ({k['type']})")
+            if k["type"].upper() == "RSA":
+                rsa.append(os.path.basename(p))
+    if rsa:
+        add("S1", "SSH user key types", " ; ".join(allk), "No RSA keys", "FIX",
+            f"RSA keys found ({', '.join(rsa)}). Signatures carry no harvest-now risk, but the plan is a guided move to Ed25519 — never automatic.",
+            "~/.ssh/*.pub via ssh-keygen -l")
+    else:
+        add("S1", "SSH user key types", " ; ".join(allk), "No RSA keys", "PASS",
+            "No RSA keys on this machine. Types and fingerprints only — key contents are never read.",
+            "~/.ssh/*.pub via ssh-keygen -l")
+
+def check_known_hosts():
+    kh = os.path.join(HOME, ".ssh", "known_hosts")
+    if not os.path.exists(kh):
+        add("S2", "SSH host keys on file", "No known_hosts file", "No RSA host keys",
+            "WATCH", "Nothing to check.", "~/.ssh/known_hosts")
+        return
+    ks = key_lines(kh)
+    if not ks:
+        add("S2", "SSH host keys on file", "known_hosts present but entries unreadable (hashed or empty)",
+            "No RSA host keys", "WATCH", "Reported as unreadable instead of guessed.",
+            "ssh-keygen -l on known_hosts")
+        return
+    rsa = [k for k in ks if k["type"].upper() == "RSA"]
+    summ = f"{len(ks)} host keys read; types: " + ", ".join(sorted(set(k['type'] for k in ks)))
+    if rsa:
+        add("S2", "SSH host keys on file", summ, "No RSA host keys", "FIX",
+            "RSA host keys present — noted for the re-key plan.", "ssh-keygen -l on known_hosts")
+    else:
+        add("S2", "SSH host keys on file", summ, "No RSA host keys", "PASS",
+            "No RSA host keys.", "ssh-keygen -l on known_hosts")
+
+# ---------- Tailscale ----------
+def check_tailscale():
+    exe = find_tool("tailscale", ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale",
+                                  "/Applications/Tailscale.app/Contents/MacOS/Tailscale"])
+    if not exe:
+        add("S6", "Tailscale version", "Not found in PATH or common install spots",
+            "1.106+", "WATCH", "Not installed, or installed somewhere this build does not look — named, not assumed.",
+            "tailscale version")
+        return
+    out = run([exe, "version"]).strip().splitlines()
+    first = out[0].strip() if out else ""
+    if not first or "error" in first.lower() or "__ERR__" in first:
+        add("S6", "Tailscale version",
+            f"A 'tailscale' command exists but its version could not be read ({first[:80] or 'no output'})",
+            "1.106+", "WATCH",
+            "Reported as unreadable instead of guessed — on this VM the command is a connector shim, not the Tailscale client.",
+            "tailscale version")
+        return
+    m = re.match(r"(\d+)\.(\d+)", first)
+    if m and (int(m.group(1)), int(m.group(2))) >= (1, 106):
+        add("S6", "Tailscale version", first, "1.106+", "PASS",
+            "ML-KEM-768 key agreement when both ends run it (per Tailscale's Dec 3, 2026 post, as reported — label kept until verified on update day).",
+            "tailscale version")
+    elif m:
+        add("S6", "Tailscale version", first, "1.106+", "FIX",
+            "Below 1.106. Fix: update Tailscale on EVERY node — one old node silently drops that link back to plain WireGuard.",
+            "tailscale version")
+    else:
+        add("S6", "Tailscale version", first or "unreadable", "1.106+", "WATCH",
+            "Version could not be parsed.", "tailscale version")
+
+# ---------- cloudflared ----------
+def check_cloudflared():
+    spots = ["/usr/local/bin/cloudflared", "/opt/homebrew/bin/cloudflared",
+             os.path.join(HOME, "homebrew/bin/cloudflared"),
+             "C:\\Program Files (x86)\\cloudflared\\cloudflared.exe"]
+    exe = find_tool("cloudflared", spots)
+    if not exe:
+        add("S7", "cloudflared version",
+            "Not found in PATH or common install spots (" + ", ".join(spots[:3]) + ")",
+            "Current version, vendor notices cleared", "WATCH",
+            "The Dec 10 lesson, kept: 'not found in PATH' is its own finding ('installed location unknown — locate before upgrading'), never printed as 'not installed'.",
+            "cloudflared --version + install-spot search")
+        return
+    out = run([exe, "--version"]).strip()
+    add("S7", "cloudflared version", out, "Current version, vendor notices cleared", "WATCH",
+        "Version recorded. Whether it is 'current' cannot be verified offline — this build says so instead of guessing. Standing notices (e.g. our Oct 26, 2026 cert notice) are cleared by upgrading.",
+        "cloudflared --version")
+
+# ---------- Caddy ----------
+def check_caddy():
+    exe = find_tool("caddy", ["/opt/paos-guard/bin/caddy", "/usr/local/bin/caddy", "/opt/homebrew/bin/caddy"])
+    cands = [os.environ.get("CADDYFILE", ""), "Caddyfile", "/opt/paos-guard/caddy/Caddyfile",
+             "/etc/caddy/Caddyfile", os.path.join(HOME, "Caddyfile")]
+    cfile = next((c for c in cands if c and os.path.isfile(c)), None)
+    if not exe:
+        add("S5", "Caddy server", "No Caddy binary found in PATH or common spots",
+            "Caddy 2.10+ and no curves pin that omits x25519mlkem768", "WATCH",
+            "Not applicable on this machine.", "caddy version + Caddyfile read")
+        return
+    vout = run([exe, "version"]).strip()
+    m = re.search(r"v?(\d+)\.(\d+)\.(\d+)", vout)
+    pin_bad, pin_seen = False, False
+    if cfile:
+        try:
+            txt = open(cfile, errors="ignore").read()
+            for cm in re.finditer(r"curves\s+([^\n}]+)", txt):
+                pin_seen = True
+                if "x25519mlkem768" not in cm.group(1).lower().replace("_", ""):
+                    pin_bad = True
+        except Exception:
+            pass
+    ver_ok = m and (int(m.group(1)), int(m.group(2))) >= (2, 10)
+    if pin_bad:
+        add("S5", "Caddy server", f"{vout} | Caddyfile: {cfile} — curves pin omits x25519mlkem768",
+            "Caddy 2.10+ and no curves pin that omits x25519mlkem768", "FIX",
+            "The pin silently turns post-quantum key exchange OFF. Fix: remove the pin or add x25519mlkem768 to it.",
+            "caddy version + Caddyfile read")
+    elif ver_ok:
+        add("S5", "Caddy server", f"{vout} | Caddyfile: {cfile or 'none found in common spots'}",
+            "Caddy 2.10+ and no curves pin that omits x25519mlkem768", "PASS",
+            "Caddy 2.10+ enables the X25519MLKEM768 hybrid by default (Go 1.24+) unless a Caddyfile pin turns it off." +
+            ("" if pin_seen else " No curves pin found."),
+            "caddy version + Caddyfile read")
+    else:
+        add("S5", "Caddy server", vout, "Caddy 2.10+", "FIX",
+            "Below Caddy 2.10. Fix: upgrade Caddy.", "caddy version")
+
+# ---------- Browsers ----------
+def check_chrome():
+    ver = ""
+    if IS_MAC:
+        plist = "/Applications/Google Chrome.app/Contents/Info.plist"
+        if os.path.exists(plist):
+            ver = run(["/usr/libexec/PlistBuddy", "-c", "Print CFBundleShortVersionString", plist]).strip()
+    else:
+        for cmd in (["google-chrome", "--version"], ["google-chrome-stable", "--version"], ["chromium", "--version"]):
+            if shutil.which(cmd[0]):
+                ver = run(cmd).strip()
+                break
+    m = re.search(r"(\d+)\.", ver)
+    if not ver or "__ERR__" in ver:
+        add("S8", "Chrome version", "Chrome not found on this machine", "Chrome 124+",
+            "WATCH", "Browser not present — nothing to check.", "Chrome version file / --version")
+    elif m and int(m.group(1)) >= 124:
+        add("S8", "Chrome version", ver, "Chrome 124+", "PASS",
+            "Chrome offers the hybrid post-quantum key exchange by default since 124.", "Chrome version file / --version")
+    elif m:
+        add("S8", "Chrome version", ver, "Chrome 124+", "FIX",
+            "Below Chrome 124. Fix: update Chrome.", "Chrome version file / --version")
+    else:
+        add("S8", "Chrome version", ver, "Chrome 124+", "WATCH",
+            "Version could not be parsed.", "Chrome version file / --version")
+
+# ---------- Updates ----------
+def check_updates():
+    if IS_LINUX:
+        out = run(["apt", "list", "--upgradable"], timeout=90)
+        pkgs = [l for l in out.splitlines() if "/" in l and not l.startswith("Listing")]
+        n = len(pkgs)
+        if "__ERR__" in out:
+            add("L2", "Pending updates", "apt list failed or timed out", "0 pending",
+                "WATCH", "Could not be read — named, not guessed.", "apt list --upgradable (list only)")
+        elif n == 0:
+            add("L2", "Pending updates", "0 packages upgradable", "0 pending", "PASS",
+                "Nothing waiting.", "apt list --upgradable (list only)")
+        else:
+            names = ", ".join(p.split("/")[0] for p in pkgs[:8])
+            add("L2", "Pending updates", f"{n} packages upgradable (first: {names})", "0 pending", "FIX",
+                "Updates are waiting. Fix path: the OS package manager, per-item approval in the full app.",
+                "apt list --upgradable (list only)")
+        en = run(["systemctl", "is-enabled", "unattended-upgrades"]).strip()
+        if en == "static":
+            add("L3", "Automatic updates", "unattended-upgrades: static (timer-driven unit, no enablement state)",
+                "Enabled", "WATCH",
+                "The unit is 'static' — it runs on its own timer rather than an enabled/disabled switch, so this build reports it as not cleanly verifiable instead of guessing.",
+                "systemctl is-enabled unattended-upgrades")
+        elif en == "enabled":
+            add("L3", "Automatic updates", "unattended-upgrades: enabled", "Enabled", "PASS",
+                "Security updates apply themselves.", "systemctl is-enabled unattended-upgrades")
+        elif en:
+            add("L3", "Automatic updates", f"unattended-upgrades: {en}", "Enabled", "FIX",
+                "Automatic updates are not on. Fix (soft): turn them on — its own approval item in the full app.",
+                "systemctl is-enabled unattended-upgrades")
+        else:
+            add("L3", "Automatic updates", "unattended-upgrades state unreadable", "Enabled", "WATCH",
+                "Not installed or not readable — the report says so.", "systemctl is-enabled unattended-upgrades")
+    if IS_MAC:
+        out = run(["softwareupdate", "-l"], timeout=240)
+        if "No new software available" in out:
+            add("M2", "Pending updates", "No new software available", "No pending security updates", "PASS",
+                "Nothing waiting.", "softwareupdate -l (list only — never installs)")
+        elif "__ERR__" in out:
+            add("M2", "Pending updates", "softwareupdate -l failed or timed out", "No pending security updates",
+                "WATCH", "Could not be read — named, not guessed.", "softwareupdate -l (list only)")
+        else:
+            labels = re.findall(r"\*\s+Label:\s+(.+)", out)
+            add("M2", "Pending updates",
+                f"{len(labels)} update(s) available: " + "; ".join(labels[:6]) if labels else out.strip()[:200],
+                "No pending security updates", "FIX",
+                "Updates are waiting. Fix path: macOS Software Update, per-item approval in the full app.",
+                "softwareupdate -l (list only — never installs)")
+        def clean_default(v):
+            return "not set" if ("Could not find" in v or "__ERR__" in v or not v) else v
+        ac = clean_default(run(["defaults", "read", "/Library/Preferences/com.apple.SoftwareUpdate", "AutomaticCheckEnabled"]).strip())
+        ai = clean_default(run(["defaults", "read", "/Library/Preferences/com.apple.SoftwareUpdate", "AutomaticallyInstallMacOSUpdates"]).strip())
+        if ac == "1" or ai == "1":
+            add("M2b", "Automatic updates", f"AutomaticCheckEnabled={ac or '?'}, AutomaticallyInstallMacOSUpdates={ai or '?'}",
+                "Auto-update on", "PASS", "macOS checks for updates automatically.", "defaults read com.apple.SoftwareUpdate")
+        else:
+            add("M2b", "Automatic updates", f"AutomaticCheckEnabled={ac or '?'}, AutomaticallyInstallMacOSUpdates={ai or '?'}",
+                "Auto-update on", "FIX", "Auto-update appears off. Fix (soft): turn it on — its own approval item in the full app.",
+                "defaults read com.apple.SoftwareUpdate")
+
+# ---------- TLS wire test ----------
+def best_openssl():
+    """The wire test needs an OpenSSL that can offer ML-KEM (3.5+).
+    macOS ships LibreSSL (cannot) — Homebrew's openssl@3 can. Pick the
+    best binary available and say which one was used."""
+    cands = ["/opt/homebrew/opt/openssl@3/bin/openssl", "/opt/homebrew/bin/openssl",
+             "/usr/local/opt/openssl@3/bin/openssl", shutil.which("openssl") or "openssl"]
+    fallback = None
+    for c in cands:
+        if not c or (os.path.isabs(c) and not os.path.exists(c)):
+            continue
+        v = run([c, "version"]).strip()
+        m = re.search(r"OpenSSL (\d+)\.(\d+)", v)
+        if m and (int(m.group(1)), int(m.group(2))) >= (3, 5):
+            return c, v
+        if fallback is None:
+            fallback = (c, v)
+    return fallback if fallback else ("openssl", "")
+
+def check_site(host):
+    sslbin, sslver = best_openssl()
+    out = run([sslbin, "s_client", "-connect", f"{host}:443", "-servername", host,
+               "-groups", "X25519MLKEM768", "-tls1_3"], timeout=25)
+    if ("unknown group" in out or "cannot be set" in out or "SSL_CONF_cmd" in out
+            or "no group" in out.lower()):
+        add("S4", f"TLS wire test — {host}",
+            f"No OpenSSL on this machine can offer X25519MLKEM768 (best found: {sslver or 'none'})",
+            "Negotiated group = X25519MLKEM768", "WATCH",
+            "The test needs a seat with OpenSSL 3.5+ (Studio 1's Homebrew OpenSSL ran it Dec 10 and again in testing). Reported as untestable HERE, not as a failure of the site.",
+            f"{sslbin} s_client -groups X25519MLKEM768 (negotiated group only; no page content fetched)")
+        return
+    m = re.search(r"Negotiated TLS1\.3 group:\s*(\S+)", out)
+    if m and "MLKEM" in m.group(1).upper():
+        add("S4", f"TLS wire test — {host}", f"Negotiated group: {m.group(1)} (via {sslver})",
+            "Negotiated group = X25519MLKEM768", "PASS",
+            "This site already speaks post-quantum key exchange to a client that offers only that group.",
+            f"{sslbin} s_client -groups X25519MLKEM768 (negotiated group only)")
+    elif m:
+        add("S4", f"TLS wire test — {host}", f"Negotiated group: {m.group(1)} (via {sslver})",
+            "Negotiated group = X25519MLKEM768", "FIX",
+            "The server answered but negotiated a classical group only. The fix depends on the server (see the Caddy check).",
+            f"{sslbin} s_client -groups X25519MLKEM768 (negotiated group only)")
+    else:
+        add("S4", f"TLS wire test — {host}", "No TLS 1.3 group negotiated / site unreachable",
+            "Negotiated group = X25519MLKEM768", "WATCH",
+            "Site unreachable or not TLS from here — named as such.", f"{sslbin} s_client")
+
+# ---------- Local AI detection (detection only — nothing is sent) ----------
+def check_local_ai():
+    found = []
+    for port, label in ((1234, "LM Studio"), (11434, "Ollama")):
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/models")
+            with urllib.request.urlopen(req, timeout=2) as r:
+                data = json.loads(r.read().decode("utf-8", "ignore"))
+                ids = [d.get("id", "?") for d in data.get("data", [])]
+                found.append(f"{label} on this computer (:{port}) — models: {', '.join(ids) if ids else 'none loaded'}")
+        except Exception:
+            pass
+    if found:
+        add("AI", "Local AI found", " ; ".join(found), "Optional — report is complete without it", "PASS",
+            "Detection only: this MVP sends NOTHING to the AI. In the full app, the first send is an approval with the exact JSON shown first.",
+            "GET 127.0.0.1:1234 / :11434 /v1/models")
+    else:
+        add("AI", "Local AI found", "No local AI answered on this computer (LM Studio :1234, Ollama :11434)",
+            "Optional — report is complete without it", "WATCH",
+            "No AI found is not a dead end: every FIX in this report already carries its plain-words meaning and official update path.",
+            "GET 127.0.0.1:1234 / :11434 /v1/models")
+
+# ---------- PQ certificates: standing fact ----------
+def check_pq_certs():
+    add("S9", "Post-quantum certificates", "No public PQ certificate exists to install today",
+        "— (cannot PASS today)", "WATCH",
+        "Let's Encrypt plans ML-DSA via Merkle Tree Certificates, aiming early Feb 2027 — a re-check date, not a promise. Anyone selling a 'quantum-safe certificate' today is selling air.",
+        "Standing fact line (design source: Let's Encrypt, Dec 3, 2026)")
+
+def main():
+    ap = sys.argv[1:]
+    sites, outdir = [], "."
+    i = 0
+    while i < len(ap):
+        if ap[i] == "--site" and i + 1 < len(ap):
+            sites.append(ap[i + 1]); i += 2
+        elif ap[i] == "--out" and i + 1 < len(ap):
+            outdir = ap[i + 1]; i += 2
+        else:
+            i += 1
+    os.makedirs(outdir, exist_ok=True)
+
+    check_os(); check_openssl(); check_openssh(); check_user_keys(); check_known_hosts()
+    check_tailscale(); check_cloudflared(); check_caddy(); check_chrome(); check_updates()
+    for s in sites:
+        check_site(s)
+    if not sites:
+        add("S4", "TLS wire test — your own sites", "No sites given (run with --site yoursite.com)",
+            "Negotiated group = X25519MLKEM768", "WATCH",
+            "The checker tests only addresses the user types in. Nothing is scanned.", "openssl s_client")
+    check_local_ai(); check_pq_certs()
+
+    counts = {"PASS": 0, "FIX": 0, "WATCH": 0}
+    for c in CHECKS:
+        counts[c["verdict"]] = counts.get(c["verdict"], 0) + 1
+    now = datetime.datetime.now().astimezone()
+    host = socket.gethostname()
+    report = {"app": "HarvestHound", "checker_version": VERSION,
+              "generated_at": now.isoformat(timespec="seconds"),
+              "machine": {"hostname": host, "system": platform.system(),
+                          "machine": platform.machine()},
+              "counts": counts, "checks": CHECKS}
+    stamp = now.strftime("%Y-%m-%d")
+    jpath = os.path.join(outdir, f"harvesthound-{host}-{stamp}.json")
+    hpath = os.path.join(outdir, f"harvesthound-{host}-{stamp}.html")
+    with open(jpath, "w") as f:
+        json.dump(report, f, indent=2)
+    jhash = hashlib.sha256(open(jpath, "rb").read()).hexdigest()
+
+    color = {"PASS": "#1d7a35", "FIX": "#b26a00", "WATCH": "#5a6b7a"}
+    rows = "\n".join(
+        f"<tr><td><b>{html.escape(c['name'])}</b><br><span class='src'>{html.escape(c['source'])}</span></td>"
+        f"<td>{html.escape(c['value'])}</td><td>{html.escape(c['threshold'])}</td>"
+        f"<td><span class='v' style='background:{color[c['verdict']]}'>{c['verdict']}</span></td>"
+        f"<td>{html.escape(c['meaning'])}</td></tr>" for c in CHECKS)
+    doc = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HarvestHound Report — {html.escape(host)} — {stamp}</title>
+<style>
+body{{font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:0;background:#f4f6f8;color:#14202b;font-size:17px;line-height:1.5}}
+.wrap{{max-width:920px;margin:0 auto;padding:22px 16px 50px}}
+h1{{font-size:30px;margin:0 0 2px}} .sub{{color:#48606f;font-size:15px}}
+.chips{{margin:16px 0}} .chip{{display:inline-block;color:#fff;border-radius:20px;padding:4px 14px;margin-right:8px;font-weight:700}}
+table{{width:100%;border-collapse:collapse;background:#fff;font-size:15.5px}}
+th,td{{border:1px solid #c9d4dc;padding:8px 9px;text-align:left;vertical-align:top}} th{{background:#e8eef3}}
+.v{{color:#fff;border-radius:6px;padding:2px 9px;font-weight:700;font-size:14px}}
+.src{{color:#7a8b98;font-size:12.5px}} .note{{background:#fff7e0;border:1px solid #d9b84a;border-radius:8px;padding:10px 14px;margin:14px 0}}
+</style></head><body><div class="wrap">
+<h1>HarvestHound Report</h1>
+<div class="sub">Machine: <b>{html.escape(host)}</b> · {now.strftime("%B %d, %Y %I:%M %p")} · Checker v{VERSION} · Built by LemDev</div>
+<div class="chips">
+<span class="chip" style="background:#1d7a35">{counts['PASS']} PASS</span>
+<span class="chip" style="background:#b26a00">{counts['FIX']} FIX</span>
+<span class="chip" style="background:#5a6b7a">{counts['WATCH']} WATCH</span>
+</div>
+<div class="note"><b>What this scan did:</b> read versions and key fingerprints only. It changed nothing on this machine, collected no private keys, passwords, or file contents, and sent nothing anywhere. <b>MVP build:</b> scan + report only — guided fixes arrive in a later stage.</div>
+<table><tr><th style="width:20%">Check</th><th style="width:27%">What was found</th><th style="width:15%">The bar</th><th style="width:9%">Verdict</th><th>What it means</th></tr>
+{rows}
+</table>
+<p class="sub">JSON twin: {html.escape(os.path.basename(jpath))} · SHA-256 {jhash}<br>
+Post-quantum certificates stay WATCH until the early-Feb-2027 re-check. Report problems to LemDev.</p>
+</div></body></html>"""
+    with open(hpath, "w") as f:
+        f.write(doc)
+    print(f"HarvestHound v{VERSION} on {host}: {counts['PASS']} PASS / {counts['FIX']} FIX / {counts['WATCH']} WATCH")
+    print(f"HTML: {hpath}")
+    print(f"JSON: {jpath} sha256:{jhash[:16]}")
+    for c in CHECKS:
+        print(f"  [{c['verdict']}] {c['id']} {c['name']}: {c['value'][:110]}")
+
+if __name__ == "__main__":
+    main()

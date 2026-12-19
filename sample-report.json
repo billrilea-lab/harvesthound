@@ -1,0 +1,161 @@
+{
+  "app": "HarvestHound",
+  "checker_version": "0.1.0-mvp",
+  "generated_at": "2026-12-17T13:19:53-05:00",
+  "machine": {
+    "hostname": "sample-mac",
+    "system": "Darwin",
+    "machine": "arm64"
+  },
+  "counts": {
+    "PASS": 9,
+    "FIX": 3,
+    "WATCH": 4
+  },
+  "checks": [
+    {
+      "id": "M1",
+      "name": "macOS version",
+      "value": "macOS 27.2.1",
+      "threshold": "26 or newer",
+      "verdict": "PASS",
+      "meaning": "macOS 26+ offers hybrid post-quantum TLS system-wide (Apple). Older systems follow their update path.",
+      "source": "sw_vers -productVersion"
+    },
+    {
+      "id": "TLS-LIB",
+      "name": "OpenSSL version",
+      "value": "LibreSSL 3.3.6",
+      "threshold": "3.5+ for ML-KEM TLS offers",
+      "verdict": "WATCH",
+      "meaning": "Version recorded.",
+      "source": "openssl version"
+    },
+    {
+      "id": "S3",
+      "name": "OpenSSH + PQ key exchange",
+      "value": "OpenSSH_10.5p1, LibreSSL 3.3.6 | ML-KEM offered: yes | sntrup761 offered: yes",
+      "threshold": "OpenSSH 10.0+ with mlkem768x25519 offered",
+      "verdict": "PASS",
+      "meaning": "OpenSSH 10+ with the ML-KEM hybrid as an offered key exchange.",
+      "source": "ssh -V + ssh -Q kex"
+    },
+    {
+      "id": "S1",
+      "name": "SSH user key types",
+      "value": "id_ed25519.pub: 256 SHA256:EXAMPLE-MASKED (ED25519) ; xfer_mini.pub: 256 SHA256:EXAMPLE-MASKED (ED25519)",
+      "threshold": "No RSA keys",
+      "verdict": "PASS",
+      "meaning": "No RSA keys on this machine. Types and fingerprints only \u2014 key contents are never read.",
+      "source": "~/.ssh/*.pub via ssh-keygen -l"
+    },
+    {
+      "id": "S2",
+      "name": "SSH host keys on file",
+      "value": "16 host keys read; types: ECDSA, ED25519, RSA",
+      "threshold": "No RSA host keys",
+      "verdict": "FIX",
+      "meaning": "RSA host keys present \u2014 noted for the re-key plan.",
+      "source": "ssh-keygen -l on known_hosts"
+    },
+    {
+      "id": "S6",
+      "name": "Tailscale version",
+      "value": "1.104.7",
+      "threshold": "1.106+",
+      "verdict": "FIX",
+      "meaning": "Below 1.106. Fix: update Tailscale on EVERY node \u2014 one old node silently drops that link back to plain WireGuard.",
+      "source": "tailscale version"
+    },
+    {
+      "id": "S7",
+      "name": "cloudflared version",
+      "value": "Not found in PATH or common install spots (/usr/local/bin/cloudflared, /opt/homebrew/bin/cloudflared, /Users/autobotz/homebrew/bin/cloudflared)",
+      "threshold": "Current version, vendor notices cleared",
+      "verdict": "WATCH",
+      "meaning": "The Dec 10 lesson, kept: 'not found in PATH' is its own finding ('installed location unknown \u2014 locate before upgrading'), never printed as 'not installed'.",
+      "source": "cloudflared --version + install-spot search"
+    },
+    {
+      "id": "S5",
+      "name": "Caddy server",
+      "value": "No Caddy binary found in PATH or common spots",
+      "threshold": "Caddy 2.10+ and no curves pin that omits x25519mlkem768",
+      "verdict": "WATCH",
+      "meaning": "Not applicable on this machine.",
+      "source": "caddy version + Caddyfile read"
+    },
+    {
+      "id": "S8",
+      "name": "Chrome version",
+      "value": "159.0.8154.60",
+      "threshold": "Chrome 124+",
+      "verdict": "PASS",
+      "meaning": "Chrome offers the hybrid post-quantum key exchange by default since 124.",
+      "source": "Chrome version file / --version"
+    },
+    {
+      "id": "M2",
+      "name": "Pending updates",
+      "value": "2 update(s) available: Command Line Tools for Xcode 27.3-27.3; macOS 27.3-26C62",
+      "threshold": "No pending security updates",
+      "verdict": "FIX",
+      "meaning": "Updates are waiting. Fix path: macOS Software Update, per-item approval in the full app.",
+      "source": "softwareupdate -l (list only \u2014 never installs)"
+    },
+    {
+      "id": "M2b",
+      "name": "Automatic updates",
+      "value": "AutomaticCheckEnabled=not set, AutomaticallyInstallMacOSUpdates=1",
+      "threshold": "Auto-update on",
+      "verdict": "PASS",
+      "meaning": "macOS checks for updates automatically.",
+      "source": "defaults read com.apple.SoftwareUpdate"
+    },
+    {
+      "id": "S4",
+      "name": "TLS wire test \u2014 court.claimstep.com",
+      "value": "Negotiated group: X25519MLKEM768 (via OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026))",
+      "threshold": "Negotiated group = X25519MLKEM768",
+      "verdict": "PASS",
+      "meaning": "This site already speaks post-quantum key exchange to a client that offers only that group.",
+      "source": "/opt/homebrew/opt/openssl@3/bin/openssl s_client -groups X25519MLKEM768 (negotiated group only)"
+    },
+    {
+      "id": "S4",
+      "name": "TLS wire test \u2014 bapa.claimstep.com",
+      "value": "Negotiated group: X25519MLKEM768 (via OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026))",
+      "threshold": "Negotiated group = X25519MLKEM768",
+      "verdict": "PASS",
+      "meaning": "This site already speaks post-quantum key exchange to a client that offers only that group.",
+      "source": "/opt/homebrew/opt/openssl@3/bin/openssl s_client -groups X25519MLKEM768 (negotiated group only)"
+    },
+    {
+      "id": "S4",
+      "name": "TLS wire test \u2014 sign.claimstep.com",
+      "value": "Negotiated group: X25519MLKEM768 (via OpenSSL 3.5.9 29 Sep 2026 (Library: OpenSSL 3.5.9 29 Sep 2026))",
+      "threshold": "Negotiated group = X25519MLKEM768",
+      "verdict": "PASS",
+      "meaning": "This site already speaks post-quantum key exchange to a client that offers only that group.",
+      "source": "/opt/homebrew/opt/openssl@3/bin/openssl s_client -groups X25519MLKEM768 (negotiated group only)"
+    },
+    {
+      "id": "AI",
+      "name": "Local AI found",
+      "value": "LM Studio on this computer (:1234) \u2014 models: local-model-1, local-model-2",
+      "threshold": "Optional \u2014 report is complete without it",
+      "verdict": "PASS",
+      "meaning": "Detection only: this MVP sends NOTHING to the AI. In the full app, the first send is an approval with the exact JSON shown first.",
+      "source": "GET 127.0.0.1:1234 / :11434 /v1/models"
+    },
+    {
+      "id": "S9",
+      "name": "Post-quantum certificates",
+      "value": "No public PQ certificate exists to install today",
+      "threshold": "\u2014 (cannot PASS today)",
+      "verdict": "WATCH",
+      "meaning": "Let's Encrypt plans ML-DSA via Merkle Tree Certificates, aiming early Feb 2027 \u2014 a re-check date, not a promise. Anyone selling a 'quantum-safe certificate' today is selling air.",
+      "source": "Standing fact line (design source: Let's Encrypt, Dec 3, 2026)"
+    }
+  ]
+}
