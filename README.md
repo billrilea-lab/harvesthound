@@ -24,7 +24,7 @@ SSH key types · OpenSSH version + post-quantum key exchange · your own sites' 
 
 - Never collects private keys or their contents, passwords, file contents, browsing data, or email contents. Versions and key fingerprints only.
 - Never phones home. No accounts, no cloud, no telemetry.
-- The scan changes nothing on your machine. This free build scans and reports; guided one-approval fixes, office mode, and shop licensing are the paid LemDev editions.
+- The scan itself changes nothing on your machine. This free build scans, reports, and prints a guided fix card for every FIX. Its optional --fix mode runs only the two safe fixes (Linux package updates, Linux Tailscale update), each with your typed yes, and re-checks after it runs. Office mode and shop licensing are the paid LemDev editions.
 
 ## The paid side (LemDev)
 

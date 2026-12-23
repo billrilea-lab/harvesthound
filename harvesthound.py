@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-HarvestHound v0.1 (MVP) — post-quantum readiness checker for macOS + Linux.
+HarvestHound v0.2 — post-quantum readiness checker for macOS + Linux.
 Built by LemDev. Design: Quantum-Ready-App-Design-2026-12-10.md
 
 Rules baked in:
@@ -9,14 +9,16 @@ Rules baked in:
   NEVER collected: private keys or contents, passwords, file contents,
   browsing data, email contents, personal files.
 - Output: one self-contained HTML report + one JSON twin.
-- MVP scope: scan + report + local-AI *detection* only. The checker does
-  NOT send findings to any AI, does NOT run fixes, and has NO cloud
-  connection of any kind. Fix approval cards arrive in a later stage.
+- v0.2 scope: scan + report + guided fix cards + local-AI *detection*
+  only. The checker does NOT send findings to any AI and has NO cloud
+  connection of any kind. The optional --fix mode runs ONLY the two safe
+  fixes (Linux package upgrades, Linux Tailscale update), each with a
+  typed yes from the user, and re-checks that item after it runs.
 """
 import datetime, hashlib, html, json, os, platform, re, shutil, socket
 import subprocess, sys, urllib.request
 
-VERSION = "0.1.0-mvp"
+VERSION = "0.2.0"
 CHECKS = []
 
 def run(cmd, timeout=30):
@@ -43,6 +45,97 @@ def find_tool(name, extra_paths):
 IS_MAC = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
 HOME = os.path.expanduser("~")
+
+
+# ---------- Fix guidance (v0.2) ----------
+def fix_guidance(c):
+    """Plain-words fix card for one FIX verdict. `command` is guidance the
+    user runs themselves. `auto_commands` is set ONLY for the two safe,
+    reversible fixes --fix mode may run (Linux apt upgrades, Linux
+    Tailscale update); everything else stays guidance-only in v0.2."""
+    cid = c["id"]
+    if cid == "L2":
+        return {"steps": "Install the waiting packages with the OS package manager. If a few stay held back afterwards, that is the OS phasing them in — they clear on a later run; the re-check names whatever is left.",
+                "command": "sudo apt-get update && sudo apt-get -y upgrade",
+                "auto_commands": [["sudo", "apt-get", "update"],
+                                  ["sudo", "apt-get", "-y", "upgrade"]]}
+    if cid == "S6" and IS_LINUX:
+        return {"steps": "Update Tailscale with its own updater (every node must be updated; one old node drops that link back to plain WireGuard).",
+                "command": "sudo tailscale update --yes",
+                "auto_commands": [["sudo", "tailscale", "update", "--yes"]]}
+    if cid == "S6":
+        return {"steps": "Update the Tailscale app on this Mac (App Store or tailscale.com download), and update every other node too — one old node drops that link back to plain WireGuard.",
+                "command": None, "auto_commands": None}
+    if cid == "M2":
+        return {"steps": "Install the listed macOS updates in System Settings > General > Software Update (or the command below, which asks for an admin password).",
+                "command": "softwareupdate -ia", "auto_commands": None}
+    if cid == "M2b":
+        return {"steps": "Turn automatic updates on: System Settings > General > Software Update > Automatic updates.",
+                "command": None, "auto_commands": None}
+    if cid == "L3":
+        return {"steps": "Turn automatic security updates on with the OS tool.",
+                "command": "sudo apt-get install -y unattended-upgrades && sudo dpkg-reconfigure -plow unattended-upgrades",
+                "auto_commands": None}
+    if cid in ("S1", "S2"):
+        return {"steps": "Plan item, not an emergency: signatures carry no harvest-now risk. Generate an Ed25519 key (ssh-keygen -t ed25519), add it everywhere the old key is used, confirm it works, then remove the old key. Never delete the old key before the new one is proven.",
+                "command": None, "auto_commands": None}
+    if cid == "S3":
+        return {"steps": "Update OpenSSH through the operating system's own updates (on macOS: Software Update; on Linux: the package manager). The ML-KEM hybrid arrives with OpenSSH 10.0+.",
+                "command": None, "auto_commands": None}
+    if cid == "S5":
+        return {"steps": "Upgrade Caddy to 2.10+ and remove any pinned `curves` list that leaves out x25519mlkem768 — the pin silently turns post-quantum key exchange off.",
+                "command": None, "auto_commands": None}
+    if cid == "S4":
+        return {"steps": "Server-side fix: see the Caddy check (S5) — the server must offer the X25519MLKEM768 group. Re-run this test after the server changes.",
+                "command": None, "auto_commands": None}
+    return {"steps": c["meaning"], "command": None, "auto_commands": None}
+
+def recheck(cid):
+    global CHECKS
+    saved = CHECKS
+    CHECKS = []
+    try:
+        {"L2": check_updates, "S6": check_tailscale}[cid]()
+        got = [c for c in CHECKS if c["id"] == cid]
+    finally:
+        CHECKS = saved
+    return got[0] if got else None
+
+def run_fixes(assume_yes, dry_run):
+    fixes = [c for c in CHECKS if c["verdict"] == "FIX"]
+    print("\n--- HarvestHound fix mode (v0.2) ---")
+    if not fixes:
+        print("No FIX items — nothing to fix.")
+        return
+    for c in fixes:
+        g = c.get("fix") or {}
+        cmds = g.get("auto_commands")
+        if not cmds:
+            print(f"[guided] {c['id']} {c['name']}: card only in v0.2 — see the fix card in the report.")
+            continue
+        pretty = " && ".join(" ".join(x) for x in cmds)
+        print(f"[safe fix] {c['id']} {c['name']}: {pretty}")
+        if dry_run:
+            print("           dry run — nothing executed.")
+            continue
+        if not assume_yes:
+            ans = input("           Apply this fix now? [y/N] ").strip().lower()
+            if ans != "y":
+                print("           skipped.")
+                continue
+        ok = True
+        for cmd in cmds:
+            p = subprocess.run(cmd, timeout=1800)
+            if p.returncode != 0:
+                ok = False
+                break
+        new = recheck(c["id"]) if ok else None
+        if new:
+            print(f"           re-check: {c['id']} is now {new['verdict']} — {new['value'][:100]}")
+        elif ok:
+            print("           ran, but the re-check could not be read — run HarvestHound again to verify.")
+        else:
+            print("           the fix command failed — nothing was re-checked. See the output above.")
 
 # ---------- OS ----------
 def check_os():
@@ -420,6 +513,9 @@ def check_pq_certs():
 def main():
     ap = sys.argv[1:]
     sites, outdir = [], "."
+    fix_mode = "--fix" in ap
+    assume_yes = "--yes" in ap
+    dry_run = "--dry-run" in ap
     i = 0
     while i < len(ap):
         if ap[i] == "--site" and i + 1 < len(ap):
@@ -440,6 +536,9 @@ def main():
             "The checker tests only addresses the user types in. Nothing is scanned.", "openssl s_client")
     check_local_ai(); check_pq_certs()
 
+    for c in CHECKS:
+        if c["verdict"] == "FIX":
+            c["fix"] = fix_guidance(c)
     counts = {"PASS": 0, "FIX": 0, "WATCH": 0}
     for c in CHECKS:
         counts[c["verdict"]] = counts.get(c["verdict"], 0) + 1
@@ -463,6 +562,18 @@ def main():
         f"<td>{html.escape(c['value'])}</td><td>{html.escape(c['threshold'])}</td>"
         f"<td><span class='v' style='background:{color[c['verdict']]}'>{c['verdict']}</span></td>"
         f"<td>{html.escape(c['meaning'])}</td></tr>" for c in CHECKS)
+    fixlist = [c for c in CHECKS if c["verdict"] == "FIX"]
+    if fixlist:
+        parts = ["<h2 style='font-size:22px;margin:22px 0 4px'>Fix cards</h2>"
+                 "<p class='sub'>One card per FIX. Run the fix, then run HarvestHound again — fixed means re-checked.</p>"]
+        for c in fixlist:
+            g = c.get("fix") or {}
+            cmd = f"<br><code>{html.escape(g['command'])}</code>" if g.get("command") else ""
+            auto = " <b>(--fix can run this one, with your typed yes)</b>" if g.get("auto_commands") else ""
+            parts.append(f"<div class='card'><b>{html.escape(c['name'])}</b> — {html.escape(g.get('steps',''))}{cmd}{auto}</div>")
+        cards = "\n".join(parts)
+    else:
+        cards = ""
     doc = f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -475,7 +586,7 @@ h1{{font-size:30px;margin:0 0 2px}} .sub{{color:#48606f;font-size:15px}}
 table{{width:100%;border-collapse:collapse;background:#fff;font-size:15.5px}}
 th,td{{border:1px solid #c9d4dc;padding:8px 9px;text-align:left;vertical-align:top}} th{{background:#e8eef3}}
 .v{{color:#fff;border-radius:6px;padding:2px 9px;font-weight:700;font-size:14px}}
-.src{{color:#7a8b98;font-size:12.5px}} .note{{background:#fff7e0;border:1px solid #d9b84a;border-radius:8px;padding:10px 14px;margin:14px 0}}
+.src{{color:#7a8b98;font-size:12.5px}} .card{{background:#fff;border:1px solid #d9b84a;border-left:6px solid #b26a00;border-radius:8px;padding:10px 14px;margin:10px 0}} .card code{{background:#eef3f6;padding:2px 6px;border-radius:4px;font-size:14px}} .note{{background:#fff7e0;border:1px solid #d9b84a;border-radius:8px;padding:10px 14px;margin:14px 0}}
 </style></head><body><div class="wrap">
 <h1>HarvestHound Report</h1>
 <div class="sub">Machine: <b>{html.escape(host)}</b> · {now.strftime("%B %d, %Y %I:%M %p")} · Checker v{VERSION} · Built by LemDev</div>
@@ -484,10 +595,12 @@ th,td{{border:1px solid #c9d4dc;padding:8px 9px;text-align:left;vertical-align:t
 <span class="chip" style="background:#b26a00">{counts['FIX']} FIX</span>
 <span class="chip" style="background:#5a6b7a">{counts['WATCH']} WATCH</span>
 </div>
-<div class="note"><b>What this scan did:</b> read versions and key fingerprints only. It changed nothing on this machine, collected no private keys, passwords, or file contents, and sent nothing anywhere. <b>MVP build:</b> scan + report only — guided fixes arrive in a later stage.</div>
+<div class="note"><b>What this scan did:</b> read versions and key fingerprints only. It changed nothing on this machine, collected no private keys, passwords, or file contents, and sent nothing anywhere. <b>v0.2:</b> scan + report + guided fix cards. The optional --fix mode runs only the safe fixes named on the cards, each with your typed yes, and re-checks after it runs.</div>
 <table><tr><th style="width:20%">Check</th><th style="width:27%">What was found</th><th style="width:15%">The bar</th><th style="width:9%">Verdict</th><th>What it means</th></tr>
 {rows}
 </table>
+{cards}
+<div class="note"><b>Free from LemDev:</b> HarvestHound rides free with the <b>Declaration Briefing</b> — LemDev's daily briefing, with a check like this one as a regular extra. Start at <a href="https://lemdev.com">lemdev.com</a>. This report was made on your own machine; nothing in it was sent anywhere.</div>
 <p class="sub">JSON twin: {html.escape(os.path.basename(jpath))} · SHA-256 {jhash}<br>
 Post-quantum certificates stay WATCH until the early-Feb-2027 re-check. Report problems to LemDev.</p>
 </div></body></html>"""
@@ -498,6 +611,8 @@ Post-quantum certificates stay WATCH until the early-Feb-2027 re-check. Report p
     print(f"JSON: {jpath} sha256:{jhash[:16]}")
     for c in CHECKS:
         print(f"  [{c['verdict']}] {c['id']} {c['name']}: {c['value'][:110]}")
+    if fix_mode:
+        run_fixes(assume_yes, dry_run)
 
 if __name__ == "__main__":
     main()
