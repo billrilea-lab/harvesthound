@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-HarvestHound v0.2.1 — post-quantum readiness checker for macOS + Linux.
+HarvestHound v0.3.0 — post-quantum readiness checker for macOS + Linux + Windows.
 Built by LemDev. Design: Quantum-Ready-App-Design-2026-12-10.md
 
 Rules baked in:
@@ -9,16 +9,19 @@ Rules baked in:
   NEVER collected: private keys or contents, passwords, file contents,
   browsing data, email contents, personal files.
 - Output: one self-contained HTML report + one JSON twin.
-- v0.2 scope: scan + report + guided fix cards + local-AI *detection*
+- v0.3 scope: scan + report + guided fix cards + local-AI *detection*
   only. The checker does NOT send findings to any AI and has NO cloud
   connection of any kind. The optional --fix mode runs ONLY the two safe
   fixes (Linux package upgrades, Linux Tailscale update), each with a
   typed yes from the user, and re-checks that item after it runs.
+  Windows arrived in v0.3 (the design's W1–W3 checks): read-only like
+  everything else, and on Windows every fix is a guided card — --fix
+  never runs anything there.
 """
 import datetime, hashlib, html, json, os, platform, re, shutil, socket
 import subprocess, sys, urllib.request
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 CHECKS = []
 
 def run(cmd, timeout=30):
@@ -55,6 +58,7 @@ def find_tool(name, extra_paths):
 
 IS_MAC = platform.system() == "Darwin"
 IS_LINUX = platform.system() == "Linux"
+IS_WIN = platform.system() == "Windows"
 HOME = os.path.expanduser("~")
 
 
@@ -87,6 +91,12 @@ def fix_guidance(c):
         return {"steps": "Turn automatic security updates on with the OS tool.",
                 "command": "sudo apt-get install -y unattended-upgrades && sudo dpkg-reconfigure -plow unattended-upgrades",
                 "auto_commands": None}
+    if cid == "W1":
+        return {"steps": "Install the waiting updates in Settings > Windows Update, then run HarvestHound again — fixed means re-checked. If this Windows version is past its support end, the real fix is the upgrade Windows offers on that same screen.",
+                "command": None, "auto_commands": None}
+    if cid == "W2":
+        return {"steps": "Turn automatic updates on: Settings > Windows Update > Advanced options. If a policy turned them off, that policy belongs to whoever manages this machine — this card is the note to hand them.",
+                "command": None, "auto_commands": None}
     if cid in ("S1", "S2"):
         return {"steps": "Plan item, not an emergency: signatures carry no harvest-now risk. Generate an Ed25519 key (ssh-keygen -t ed25519), add it everywhere the old key is used, confirm it works, then remove the old key. Never delete the old key before the new one is proven.",
                 "command": None, "auto_commands": None}
@@ -156,11 +166,19 @@ def run_fixes(assume_yes, dry_run):
 def check_os():
     if IS_MAC:
         v = run(["sw_vers", "-productVersion"]).strip()
-        add("M1", "macOS version", f"macOS {v}", "26 or newer",
-            "PASS" if v and float(".".join(v.split(".")[:2])) >= 26 else "WATCH",
+        m1 = "PASS" if v and float(".".join(v.split(".")[:2])) >= 26 else "WATCH"
+        add("M1", "macOS version", f"macOS {v}", "26 or newer", m1,
             "macOS 26+ offers hybrid post-quantum TLS system-wide (Apple). Older systems follow their update path.",
             "sw_vers -productVersion")
+        add("M3", "Safari post-quantum readiness", f"Safari ships with macOS {v} — its post-quantum support rides the OS",
+            "Follows the macOS version (M1)", m1,
+            "Safari offers hybrid post-quantum TLS on macOS 26+. On older systems this line follows the macOS verdict above (M1) — it is never a separate alarm." if m1 == "PASS"
+            else "Follows the macOS verdict above (M1) — Safari's post-quantum support arrives with the OS update.",
+            "Derived from M1 (design: Safari rides the OS)")
         return v
+    if IS_WIN:
+        check_windows()
+        return platform.platform()
     if IS_LINUX:
         pretty = ""
         try:
@@ -177,9 +195,112 @@ def check_os():
         add("L1", "Operating system", f"{pretty}, kernel {kern}", "Supported (non-EOL) release",
             verdict, meaning, "/etc/os-release + uname -r")
         return pretty
-    add("OS", "Operating system", platform.platform(), "macOS or Linux", "WATCH",
-        "This build covers macOS and Linux; Windows is v1.1.", "platform module")
+    add("OS", "Operating system", platform.platform(), "macOS, Linux, or Windows", "WATCH",
+        "This build covers macOS, Linux, and Windows; this system is none of the three.", "platform module")
     return platform.platform()
+
+# ---------- Windows (design W1–W3; W3 is the shared OpenSSH check, S3) ----------
+def ps_encoded(script):
+    """Run a PowerShell script via -EncodedCommand (UTF-16LE base64) so no
+    quoting in the script can break the command line. Read-only scripts only."""
+    import base64
+    enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return run(["powershell", "-NoProfile", "-EncodedCommand", enc], timeout=600)
+
+def check_windows():
+    # W1 — version (Get-ComputerInfo) + pending updates (Windows Update
+    # Agent COM search: read-only, installs nothing). One invocation; the
+    # parser tolerates a timeout that keeps only the version lines.
+    script = (
+        "$ErrorActionPreference = 'SilentlyContinue'\n"
+        "$ci = Get-ComputerInfo -Property OsName, OsVersion, OsBuildNumber\n"
+        "'OSNAME=' + $ci.OsName\n"
+        "'OSVERSION=' + $ci.OsVersion\n"
+        "'OSBUILD=' + $ci.OsBuildNumber\n"
+        "try {\n"
+        "  $s = New-Object -ComObject Microsoft.Update.Session\n"
+        "  $r = $s.CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0')\n"
+        "  'UPDCOUNT=' + $r.Updates.Count\n"
+        "  foreach ($u in $r.Updates) { 'UPD=' + $u.Title }\n"
+        "} catch { 'UPDCOUNT=ERR' }\n"
+    )
+    out = ps_encoded(script)
+    kv, titles = {}, []
+    for line in out.splitlines():
+        if "=" not in line:
+            continue
+        k, val = line.split("=", 1)
+        if k == "UPD":
+            titles.append(val.strip())
+        else:
+            kv[k.strip()] = val.strip()
+    osname = kv.get("OSNAME", "")
+    osver = kv.get("OSVERSION", "")
+    build = kv.get("OSBUILD", "")
+    pending = None
+    if kv.get("UPDCOUNT", "").isdigit():
+        pending = int(kv["UPDCOUNT"])
+    if not osname:
+        add("W1", "Windows version + updates", "Windows version could not be read",
+            "Supported Windows version, no pending security updates", "WATCH",
+            "Get-ComputerInfo returned nothing readable — reported as unreadable instead of guessed.",
+            "Get-ComputerInfo + Windows Update Agent search (read-only)")
+    else:
+        disp = osname + (f" (version {osver}, build {build})" if osver else "")
+        eol = ""
+        if "windows 10" in osname.lower():
+            eol = " Windows 10 left support on October 14, 2025 (Microsoft lifecycle) unless the paid ESU program covers this machine — this build cannot see ESU enrollment."
+        if pending is None:
+            add("W1", "Windows version + updates", disp + " | pending-update count could not be read",
+                "Supported Windows version, no pending security updates", "WATCH",
+                "The version read fine but the update search did not answer — named, not guessed." + eol,
+                "Get-ComputerInfo + Windows Update Agent search (read-only)")
+        elif pending > 0:
+            named = "; ".join(titles[:8])
+            add("W1", "Windows version + updates",
+                f"{disp} | {pending} update(s) waiting" + (f": {named}" if named else ""),
+                "Supported Windows version, no pending security updates", "FIX",
+                "Updates are waiting. Fix path: Settings > Windows Update, per-item approval in the full app." + eol,
+                "Get-ComputerInfo + Windows Update Agent search (read-only)")
+        elif eol:
+            add("W1", "Windows version + updates", disp + " | 0 updates waiting",
+                "Supported Windows version, no pending security updates", "WATCH", eol.strip(),
+                "Get-ComputerInfo + Windows Update Agent search (read-only)")
+        else:
+            add("W1", "Windows version + updates", disp + " | 0 updates waiting",
+                "Supported Windows version, no pending security updates", "PASS",
+                "A supported Windows version with nothing waiting.",
+                "Get-ComputerInfo + Windows Update Agent search (read-only)")
+    # W2 — automatic-update state: the AU policy key (read-only) + the
+    # Windows Update service's start type.
+    reg = run(["reg", "query", r"HKLM\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU", "/v", "NoAutoUpdate"])
+    m = re.search(r"NoAutoUpdate\s+REG_DWORD\s+0x([0-9a-fA-F]+)", reg)
+    policy_off = bool(m and int(m.group(1), 16) == 1)
+    qc = run(["sc", "qc", "wuauserv"])
+    ms = re.search(r"START_TYPE\s*:\s*(\d+)", qc)
+    start_type = {"2": "automatic", "3": "manual (demand start)", "4": "DISABLED"}.get(ms.group(1), "") if ms else ""
+    svc_off = bool(ms and ms.group(1) == "4")
+    if policy_off:
+        add("W2", "Automatic updates (Windows)", "Policy NoAutoUpdate = 1 (automatic updates turned off by policy)",
+            "Automatic updates on", "FIX",
+            "A policy is holding updates off. Fix (soft): turn them on — its own approval item in the full app.",
+            "Registry policy read + sc qc wuauserv (read-only)")
+    elif svc_off:
+        add("W2", "Automatic updates (Windows)", "Windows Update service start type: DISABLED",
+            "Automatic updates on", "FIX",
+            "The Windows Update service itself is disabled, so nothing can arrive on its own. Fix (soft): re-enable it — its own approval item in the full app.",
+            "Registry policy read + sc qc wuauserv (read-only)")
+    elif start_type:
+        add("W2", "Automatic updates (Windows)",
+            f"No policy turning updates off; Windows Update service start type: {start_type}",
+            "Automatic updates on", "PASS",
+            "Automatic updates are on (Windows' default — updates download and install on their own schedule).",
+            "Registry policy read + sc qc wuauserv (read-only)")
+    else:
+        add("W2", "Automatic updates (Windows)", "Update policy and service state could not be read",
+            "Automatic updates on", "WATCH",
+            "Could not be read — named, not guessed.",
+            "Registry policy read + sc qc wuauserv (read-only)")
 
 # ---------- OpenSSL ----------
 def check_openssl():
@@ -191,8 +312,8 @@ def check_openssl():
             verdict, meaning = "PASS", "OpenSSL 3.5+ can offer the X25519MLKEM768 post-quantum group for TLS tests."
         else:
             meaning = "Older TLS library: works, but cannot itself offer the ML-KEM group (needs 3.5+). Not a break — the apps using their own TLS stacks are unaffected."
-    add("TLS-LIB", "OpenSSL version", out or "not found", "3.5+ for ML-KEM TLS offers",
-        verdict, meaning, "openssl version")
+    add("TLS-LIB", "OpenSSL version", "not found" if "__ERR__" in out else (out or "not found"),
+        "3.5+ for ML-KEM TLS offers", verdict, meaning, "openssl version")
 
 # ---------- OpenSSH ----------
 def parse_ssh_version(out):
@@ -282,7 +403,8 @@ def check_known_hosts():
 # ---------- Tailscale ----------
 def check_tailscale():
     exe = find_tool("tailscale", ["/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale",
-                                  "/Applications/Tailscale.app/Contents/MacOS/Tailscale"])
+                                  "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                                  "C:\\Program Files\\Tailscale\\tailscale.exe"])
     if not exe:
         add("S6", "Tailscale version", "Not found in PATH or common install spots",
             "1.106+", "WATCH", "Not installed, or installed somewhere this build does not look — named, not assumed.",
@@ -312,13 +434,19 @@ def check_tailscale():
 
 # ---------- cloudflared ----------
 def check_cloudflared():
-    spots = ["/usr/local/bin/cloudflared", "/opt/homebrew/bin/cloudflared",
-             os.path.join(HOME, "homebrew/bin/cloudflared"),
-             "C:\\Program Files (x86)\\cloudflared\\cloudflared.exe"]
+    if IS_WIN:
+        spots = ["C:\\Program Files\\cloudflared\\cloudflared.exe",
+                 "C:\\Program Files (x86)\\cloudflared\\cloudflared.exe"]
+        shown = ", ".join(spots)
+    else:
+        spots = ["/usr/local/bin/cloudflared", "/opt/homebrew/bin/cloudflared",
+                 os.path.join(HOME, "homebrew/bin/cloudflared"),
+                 "C:\\Program Files (x86)\\cloudflared\\cloudflared.exe"]
+        shown = ", ".join(spots[:3])
     exe = find_tool("cloudflared", spots)
     if not exe:
         add("S7", "cloudflared version",
-            "Not found in PATH or common install spots (" + ", ".join(spots[:3]) + ")",
+            "Not found in PATH or common install spots (" + shown + ")",
             "Current version, vendor notices cleared", "WATCH",
             "The Dec 10 lesson, kept: 'not found in PATH' is its own finding ('installed location unknown — locate before upgrading'), never printed as 'not installed'.",
             "cloudflared --version + install-spot search")
@@ -375,7 +503,14 @@ def check_caddy():
 # ---------- Browsers ----------
 def check_chrome():
     ver = ""
-    if IS_MAC:
+    if IS_WIN:
+        for hive in ("HKCU", "HKLM"):
+            out = run(["reg", "query", hive + r"\SOFTWARE\Google\Chrome\BLBeacon", "/v", "version"])
+            mv = re.search(r"version\s+REG_SZ\s+(\S+)", out)
+            if mv:
+                ver = mv.group(1)
+                break
+    elif IS_MAC:
         plist = "/Applications/Google Chrome.app/Contents/Info.plist"
         if os.path.exists(plist):
             ver = run(["/usr/libexec/PlistBuddy", "-c", "Print CFBundleShortVersionString", plist]).strip()
@@ -623,7 +758,7 @@ th,td{{border:1px solid #c9d4dc;padding:8px 9px;text-align:left;vertical-align:t
 <span class="chip" style="background:#b26a00">{counts['FIX']} FIX</span>
 <span class="chip" style="background:#5a6b7a">{counts['WATCH']} WATCH</span>
 </div>
-<div class="note"><b>What this scan did:</b> read versions and key fingerprints only. It changed nothing on this machine, collected no private keys, passwords, or file contents, and sent nothing anywhere. <b>v0.2.1:</b> scan + report + guided fix cards. The optional --fix mode runs only the safe fixes named on the cards, each with your typed yes, and re-checks after it runs.</div>
+<div class="note"><b>What this scan did:</b> read versions and key fingerprints only. It changed nothing on this machine, collected no private keys, passwords, or file contents, and sent nothing anywhere. <b>v{VERSION}:</b> scan + report + guided fix cards. The optional --fix mode runs only the safe fixes named on the cards, each with your typed yes, and re-checks after it runs.</div>
 <table><tr><th style="width:20%">Check</th><th style="width:27%">What was found</th><th style="width:15%">The bar</th><th style="width:9%">Verdict</th><th>What it means</th></tr>
 {rows}
 </table>

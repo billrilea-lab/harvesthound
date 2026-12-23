@@ -1,7 +1,7 @@
 {
   "app": "HarvestHound",
-  "checker_version": "0.2.1",
-  "generated_at": "2026-12-23T12:12:12-05:00",
+  "checker_version": "0.3.0",
+  "generated_at": "2026-12-23T12:39:58-05:00",
   "machine": {
     "hostname": "sample-mac",
     "system": "Darwin",
@@ -10,7 +10,7 @@
   "counts": {
     "PASS": 11,
     "FIX": 1,
-    "WATCH": 4
+    "WATCH": 5
   },
   "checks": [
     {
@@ -21,6 +21,15 @@
       "verdict": "PASS",
       "meaning": "macOS 26+ offers hybrid post-quantum TLS system-wide (Apple). Older systems follow their update path.",
       "source": "sw_vers -productVersion"
+    },
+    {
+      "id": "M3",
+      "name": "Safari post-quantum readiness",
+      "value": "Safari ships with macOS 27.4 \u2014 its post-quantum support rides the OS",
+      "threshold": "Follows the macOS version (M1)",
+      "verdict": "PASS",
+      "meaning": "Safari offers hybrid post-quantum TLS on macOS 26+. On older systems this line follows the macOS verdict above (M1) \u2014 it is never a separate alarm.",
+      "source": "Derived from M1 (design: Safari rides the OS)"
     },
     {
       "id": "TLS-LIB",
@@ -46,7 +55,7 @@
       "value": "work-key-1.pub: 256 SHA256:EXAMPLE-MASKED (ED25519) ; work-key-2.pub: 256 SHA256:EXAMPLE-MASKED (ED25519)",
       "threshold": "No RSA keys",
       "verdict": "PASS",
-      "meaning": "No RSA keys on this machine. Types and fingerprints only — key contents are never read.",
+      "meaning": "No RSA keys on this machine. Types and fingerprints only \u2014 key contents are never read.",
       "source": "~/.ssh/*.pub via ssh-keygen -l"
     },
     {
@@ -55,7 +64,7 @@
       "value": "13 host keys read; types: ECDSA, ED25519, RSA",
       "threshold": "No RSA host keys",
       "verdict": "FIX",
-      "meaning": "RSA host keys present — noted for the re-key plan.",
+      "meaning": "RSA host keys present \u2014 noted for the re-key plan.",
       "source": "ssh-keygen -l on known_hosts",
       "fix": {
         "steps": "Plan item, not an emergency: signatures carry no harvest-now risk. Generate an Ed25519 key (ssh-keygen -t ed25519), add it everywhere the old key is used, confirm it works, then remove the old key. Never delete the old key before the new one is proven.",
@@ -69,7 +78,7 @@
       "value": "1.106.4",
       "threshold": "1.106+",
       "verdict": "PASS",
-      "meaning": "ML-KEM-768 key agreement when both ends run it (per Tailscale's Dec 3, 2026 post, as reported — label kept until verified on update day).",
+      "meaning": "ML-KEM-768 key agreement when both ends run it (per Tailscale's Dec 3, 2026 post, as reported \u2014 label kept until verified on update day).",
       "source": "tailscale version"
     },
     {
@@ -78,7 +87,7 @@
       "value": "Not found in PATH or common install spots (/usr/local/bin/cloudflared, /opt/homebrew/bin/cloudflared, /Users/sample-user/homebrew/bin/cloudflared)",
       "threshold": "Current version, vendor notices cleared",
       "verdict": "WATCH",
-      "meaning": "The Dec 10 lesson, kept: 'not found in PATH' is its own finding ('installed location unknown — locate before upgrading'), never printed as 'not installed'.",
+      "meaning": "The Dec 10 lesson, kept: 'not found in PATH' is its own finding ('installed location unknown \u2014 locate before upgrading'), never printed as 'not installed'.",
       "source": "cloudflared --version + install-spot search"
     },
     {
@@ -106,7 +115,7 @@
       "threshold": "No pending security updates",
       "verdict": "PASS",
       "meaning": "Nothing waiting.",
-      "source": "softwareupdate -l (list only — never installs)"
+      "source": "softwareupdate -l (list only \u2014 never installs)"
     },
     {
       "id": "M2b",
@@ -119,7 +128,7 @@
     },
     {
       "id": "S4",
-      "name": "TLS wire test — court.claimstep.com",
+      "name": "TLS wire test \u2014 court.claimstep.com",
       "value": "Negotiated group: X25519MLKEM768 (via OpenSSL 3.6.5 29 Sep 2026 (Library: OpenSSL 3.6.5 29 Sep 2026))",
       "threshold": "Negotiated group = X25519MLKEM768",
       "verdict": "PASS",
@@ -128,7 +137,7 @@
     },
     {
       "id": "S4",
-      "name": "TLS wire test — bapa.claimstep.com",
+      "name": "TLS wire test \u2014 bapa.claimstep.com",
       "value": "Negotiated group: X25519MLKEM768 (via OpenSSL 3.6.5 29 Sep 2026 (Library: OpenSSL 3.6.5 29 Sep 2026))",
       "threshold": "Negotiated group = X25519MLKEM768",
       "verdict": "PASS",
@@ -137,7 +146,7 @@
     },
     {
       "id": "S4",
-      "name": "TLS wire test — sign.claimstep.com",
+      "name": "TLS wire test \u2014 sign.claimstep.com",
       "value": "Negotiated group: X25519MLKEM768 (via OpenSSL 3.6.5 29 Sep 2026 (Library: OpenSSL 3.6.5 29 Sep 2026))",
       "threshold": "Negotiated group = X25519MLKEM768",
       "verdict": "PASS",
@@ -147,19 +156,19 @@
     {
       "id": "AI",
       "name": "Local AI found",
-      "value": "LM Studio on this computer (:1234) — models: local-model-1, local-model-2, local-model-3, local-model-4, local-model-5, local-model-6, local-model-7, local-model-8, local-model-9, local-model-10, local-model-11, local-model-12, local-model-13, local-model-14, local-model-15, local-model-16, local-model-17",
-      "threshold": "Optional — report is complete without it",
-      "verdict": "PASS",
-      "meaning": "Detection only: this MVP sends NOTHING to the AI. In the full app, the first send is an approval with the exact JSON shown first.",
+      "value": "No local AI answered on this computer (LM Studio :1234, Ollama :11434)",
+      "threshold": "Optional \u2014 report is complete without it",
+      "verdict": "WATCH",
+      "meaning": "No AI found is not a dead end: every FIX in this report already carries its plain-words meaning and official update path.",
       "source": "GET 127.0.0.1:1234 / :11434 /v1/models"
     },
     {
       "id": "S9",
       "name": "Post-quantum certificates",
       "value": "No public PQ certificate exists to install today",
-      "threshold": "— (cannot PASS today)",
+      "threshold": "\u2014 (cannot PASS today)",
       "verdict": "WATCH",
-      "meaning": "Let's Encrypt plans ML-DSA via Merkle Tree Certificates, aiming early Feb 2027 — a re-check date, not a promise. Anyone selling a 'quantum-safe certificate' today is selling air.",
+      "meaning": "Let's Encrypt plans ML-DSA via Merkle Tree Certificates, aiming early Feb 2027 \u2014 a re-check date, not a promise. Anyone selling a 'quantum-safe certificate' today is selling air.",
       "source": "Standing fact line (design source: Let's Encrypt, Dec 3, 2026)"
     }
   ]
