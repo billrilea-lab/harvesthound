@@ -36,4 +36,4 @@ Support: help@lemdev.com · Publisher: LemDev — https://lemdev.com
 
 ## License
 
-Free to run for your own machines. Redistribution and resale terms are in `LICENSE` (LemDev). The checker is a single Python file using only the standard library — read it top to bottom before you run it; it's short, and it does exactly what this page says.
+Free to run for your own machines. Redistribution and resale terms are in `LICENSE` (LemDev). The checker is a single Python file using only the standard library — read it top to bottom before you run it; it's short, and it does exactly what this page says. Version history: see `CHANGELOG.md`.
