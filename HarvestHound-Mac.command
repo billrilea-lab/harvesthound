@@ -4,11 +4,18 @@
 cd "$(dirname "$0")"
 mkdir -p HarvestHound-Reports
 python3 harvesthound.py --out HarvestHound-Reports
-newest=$(ls -t HarvestHound-Reports/*.html 2>/dev/null | head -1)
-if [ -n "$newest" ]; then
-  open "$newest"
+rc=$?
+if [ $rc -ne 0 ]; then
   echo
-  echo "Your report opened in the browser: $newest"
+  echo "HarvestHound did not finish (error $rc) — no report was opened, so you never see a stale one."
+  echo "Keep this window open and tell LemDev what it says above."
+else
+  newest=$(ls -t HarvestHound-Reports/*.html 2>/dev/null | head -1)
+  if [ -n "$newest" ]; then
+    open "$newest"
+    echo
+    echo "Your report opened in the browser: $newest"
+  fi
 fi
 echo
 read -p "Press Enter to close this window..."

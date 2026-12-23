@@ -28,7 +28,7 @@ SSH key types · OpenSSH version + post-quantum key exchange · your own sites' 
 
 ## The paid side (LemDev)
 
-- **Done-for-you audits** — we run it, guide the fixes, hand you the signed-off report.
+- **Done-for-you audits — $149 per machine.** We run the check on your machine, explain every line in plain words, and hand you the signed-off report. Start at https://lemdev.com.
 - **Quarterly re-checks** — post-quantum is a moving target; the re-scan diff is the subscription.
 - **Shop licenses** — IT shops and MSPs: your logo on the report, office mode, offline license key.
 

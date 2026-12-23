@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-HarvestHound v0.2 — post-quantum readiness checker for macOS + Linux.
+HarvestHound v0.2.1 — post-quantum readiness checker for macOS + Linux.
 Built by LemDev. Design: Quantum-Ready-App-Design-2026-12-10.md
 
 Rules baked in:
@@ -18,13 +18,24 @@ Rules baked in:
 import datetime, hashlib, html, json, os, platform, re, shutil, socket
 import subprocess, sys, urllib.request
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 CHECKS = []
 
 def run(cmd, timeout=30):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                           stdin=subprocess.DEVNULL, timeout=timeout)
         return (p.stdout or "") + (p.stderr or "")
+    except subprocess.TimeoutExpired as e:
+        # Keep whatever the command printed before the timeout — the TLS
+        # wire test's negotiated-group line arrives before s_client exits.
+        out = e.stdout or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        err = e.stderr or ""
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", "replace")
+        return out + err
     except Exception as e:
         return f"__ERR__ {e}"
 
@@ -103,7 +114,7 @@ def recheck(cid):
 
 def run_fixes(assume_yes, dry_run):
     fixes = [c for c in CHECKS if c["verdict"] == "FIX"]
-    print("\n--- HarvestHound fix mode (v0.2) ---")
+    print(f"\n--- HarvestHound fix mode (v{VERSION}) ---")
     if not fixes:
         print("No FIX items — nothing to fix.")
         return
@@ -111,7 +122,7 @@ def run_fixes(assume_yes, dry_run):
         g = c.get("fix") or {}
         cmds = g.get("auto_commands")
         if not cmds:
-            print(f"[guided] {c['id']} {c['name']}: card only in v0.2 — see the fix card in the report.")
+            print(f"[guided] {c['id']} {c['name']}: card only — see the fix card in the report.")
             continue
         pretty = " && ".join(" ".join(x) for x in cmds)
         print(f"[safe fix] {c['id']} {c['name']}: {pretty}")
@@ -119,7 +130,11 @@ def run_fixes(assume_yes, dry_run):
             print("           dry run — nothing executed.")
             continue
         if not assume_yes:
-            ans = input("           Apply this fix now? [y/N] ").strip().lower()
+            try:
+                ans = input("           Apply this fix now? [y/N] ").strip().lower()
+            except EOFError:
+                ans = ""
+                print("           (no answer possible — input closed)")
             if ans != "y":
                 print("           skipped.")
                 continue
@@ -197,7 +212,7 @@ def check_openssh():
         verdict = "FIX"
         meaning = ("Has the older sntrup761 post-quantum hybrid (default since 9.0) but not the current ML-KEM hybrid. "
                    "Fix: update OpenSSH through the OS's own updates.") if has_sntrup else \
-                  "OpenSSH 9.x without a PQ hybrid listed. Fix: update OpenSSH through the OS's own updates."
+                  f"OpenSSH {v[0]}.{v[1]} without a PQ hybrid listed. Fix: update OpenSSH through the OS's own updates."
     elif v:
         verdict, meaning = "FIX", "Below OpenSSH 9.0: no post-quantum key exchange at all. Fix: update OpenSSH through the OS's own updates."
     else:
@@ -230,7 +245,11 @@ def check_user_keys():
             allk.append(f"{os.path.basename(p)}: {k['bits']} {k['fingerprint']} ({k['type']})")
             if k["type"].upper() == "RSA":
                 rsa.append(os.path.basename(p))
-    if rsa:
+    if not allk:
+        add("S1", "SSH user key types", f"{len(pubs)} .pub file(s) found but none could be read as a public key",
+            "No RSA keys", "WATCH", "Reported as unreadable instead of guessed — a file that does not parse proves nothing either way.",
+            "~/.ssh/*.pub via ssh-keygen -l")
+    elif rsa:
         add("S1", "SSH user key types", " ; ".join(allk), "No RSA keys", "FIX",
             f"RSA keys found ({', '.join(rsa)}). Signatures carry no harvest-now risk, but the plan is a guided move to Ed25519 — never automatic.",
             "~/.ssh/*.pub via ssh-keygen -l")
@@ -333,7 +352,12 @@ def check_caddy():
         except Exception:
             pass
     ver_ok = m and (int(m.group(1)), int(m.group(2))) >= (2, 10)
-    if pin_bad:
+    if not m:
+        add("S5", "Caddy server", f"{vout or 'version output unreadable'} | Caddyfile: {cfile or 'none found in common spots'}",
+            "Caddy 2.10+ and no curves pin that omits x25519mlkem768", "WATCH",
+            "A Caddy binary is present but its version could not be read — reported as unreadable instead of guessed.",
+            "caddy version + Caddyfile read")
+    elif pin_bad:
         add("S5", "Caddy server", f"{vout} | Caddyfile: {cfile} — curves pin omits x25519mlkem768",
             "Caddy 2.10+ and no curves pin that omits x25519mlkem768", "FIX",
             "The pin silently turns post-quantum key exchange OFF. Fix: remove the pin or add x25519mlkem768 to it.",
@@ -429,6 +453,10 @@ def check_updates():
         if ac == "1" or ai == "1":
             add("M2b", "Automatic updates", f"AutomaticCheckEnabled={ac or '?'}, AutomaticallyInstallMacOSUpdates={ai or '?'}",
                 "Auto-update on", "PASS", "macOS checks for updates automatically.", "defaults read com.apple.SoftwareUpdate")
+        elif ac == "not set" and ai == "not set":
+            add("M2b", "Automatic updates", "Neither SoftwareUpdate default is set on this Mac",
+                "Auto-update on", "WATCH", "Unset defaults prove nothing either way — reported as unverifiable instead of guessed. Check System Settings > General > Software Update > Automatic updates.",
+                "defaults read com.apple.SoftwareUpdate")
         else:
             add("M2b", "Automatic updates", f"AutomaticCheckEnabled={ac or '?'}, AutomaticallyInstallMacOSUpdates={ai or '?'}",
                 "Auto-update on", "FIX", "Auto-update appears off. Fix (soft): turn it on — its own approval item in the full app.",
@@ -595,12 +623,12 @@ th,td{{border:1px solid #c9d4dc;padding:8px 9px;text-align:left;vertical-align:t
 <span class="chip" style="background:#b26a00">{counts['FIX']} FIX</span>
 <span class="chip" style="background:#5a6b7a">{counts['WATCH']} WATCH</span>
 </div>
-<div class="note"><b>What this scan did:</b> read versions and key fingerprints only. It changed nothing on this machine, collected no private keys, passwords, or file contents, and sent nothing anywhere. <b>v0.2:</b> scan + report + guided fix cards. The optional --fix mode runs only the safe fixes named on the cards, each with your typed yes, and re-checks after it runs.</div>
+<div class="note"><b>What this scan did:</b> read versions and key fingerprints only. It changed nothing on this machine, collected no private keys, passwords, or file contents, and sent nothing anywhere. <b>v0.2.1:</b> scan + report + guided fix cards. The optional --fix mode runs only the safe fixes named on the cards, each with your typed yes, and re-checks after it runs.</div>
 <table><tr><th style="width:20%">Check</th><th style="width:27%">What was found</th><th style="width:15%">The bar</th><th style="width:9%">Verdict</th><th>What it means</th></tr>
 {rows}
 </table>
 {cards}
-<div class="note"><b>Free from LemDev:</b> HarvestHound rides free with the <b>Declaration Briefing</b> — LemDev's daily briefing, with a check like this one as a regular extra. Start at <a href="https://lemdev.com">lemdev.com</a>. This report was made on your own machine; nothing in it was sent anywhere.</div>
+<div class="note"><b>Free from LemDev:</b> HarvestHound rides free with the <b>Declaration Briefing</b> — LemDev's daily briefing, with a check like this one as a regular extra. Start at <a href="https://lemdev.com">lemdev.com</a>. <b>Rather have it done for you?</b> LemDev runs this same check on your machine, explains every line in plain words, and signs off the report — <b>$149 per machine</b>. Start at <a href="https://lemdev.com">lemdev.com</a>. This report was made on your own machine; nothing in it was sent anywhere.</div>
 <p class="sub">JSON twin: {html.escape(os.path.basename(jpath))} · SHA-256 {jhash}<br>
 Post-quantum certificates stay WATCH until the early-Feb-2027 re-check. Report problems to LemDev.</p>
 </div></body></html>"""
